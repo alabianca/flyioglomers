@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"glomers/internal/broadcast"
+	"glomers/internal/broadcast/collections"
 	"log"
 	"sync"
 
@@ -17,7 +19,7 @@ type broadcastedMessage struct {
 }
 
 type BroadcastResult struct {
-	Broadcast Broadcast
+	Broadcast broadcast.Broadcast
 	Acked     bool
 }
 
@@ -43,170 +45,122 @@ func (t *Topology) GetNeighbors() []string {
 	return t.Neighbors
 }
 
-type BroadcastMessage struct {
-	Value int
+type broadcastServer struct {
+	n           *maelstrom.Node
+	seen        *collections.MutexSet
+	mqueue      *collections.MutexQueue
+	wake        chan struct{}
+	broadcaster chan broadcast.Broadcast
+	jobs        chan broadcast.Broadcast
+	results     chan BroadcastResult
+	topology    *Topology
 }
 
-type Broadcast struct {
-	Message BroadcastMessage
-	To      []string
-}
-
-type MutexSet struct {
-	mu    sync.Mutex
-	items map[int]bool
-}
-
-func NewMutexSet() *MutexSet {
-	return &MutexSet{items: make(map[int]bool)}
-}
-
-func (m *MutexSet) HasValue(v int) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, ok := m.items[v]
-	return ok
-}
-
-// Set sets the value if not present
-// Returns false if the value was already present
-func (m *MutexSet) Set(v int) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, ok := m.items[v]
-	if ok {
-		return false
+func newBroadcastServer(n *maelstrom.Node) *broadcastServer {
+	return &broadcastServer{
+		n:           n,
+		seen:        collections.NewMutexSet(),
+		mqueue:      collections.NewMutexQueue(),
+		wake:        make(chan struct{}, 1),
+		broadcaster: make(chan broadcast.Broadcast),
+		jobs:        make(chan broadcast.Broadcast),
+		results:     make(chan BroadcastResult),
+		topology:    &Topology{},
 	}
-	m.items[v] = true
-	return true
 }
 
-func (m *MutexSet) Items() []int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	items := make([]int, 0)
-	for k, _ := range m.items {
-		items = append(items, k)
+func (s *broadcastServer) notify() {
+	select {
+	case s.wake <- struct{}{}: // send signal to the consumer
+	default: // don't block
 	}
-	return items
-}
-
-type MutexQueue struct {
-	mu    sync.Mutex
-	items []BroadcastMessage
-}
-
-func NewMutexQueue() *MutexQueue {
-	return &MutexQueue{}
-}
-
-func (q *MutexQueue) Enqueue(item BroadcastMessage) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.items = append(q.items, item)
-}
-
-func (q *MutexQueue) Dequeue() (BroadcastMessage, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	var zero BroadcastMessage
-
-	if len(q.items) == 0 {
-		return zero, false
-	}
-
-	item := q.items[0]
-	q.items = q.items[1:]
-	return item, true
 }
 
 func main() {
 	n := maelstrom.NewNode()
-	seen := NewMutexSet()
-	//mqueue := make(chan BroadcastMessage)
-	mqueue := NewMutexQueue()
-	wake := make(chan struct{}, 1)
-	broadcaster := make(chan Broadcast)
-	jobs := make(chan Broadcast)
-	results := make(chan BroadcastResult)
-	topology := &Topology{}
+	s := newBroadcastServer(n)
 
-	notify := func() {
-		select {
-		case wake <- struct{}{}: // send signal to the consumer
-		default: // don't block
-		}
+	n.Handle("broadcast", s.handleBroadcast)
+	n.Handle("read", s.handleRead)
+	n.Handle("topology", s.handleTopology)
+
+	go s.forwardLoop(context.Background())
+
+	if err := n.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func (s *broadcastServer) handleBroadcast(msg maelstrom.Message) error {
+	var body map[string]any
+	if err := json.Unmarshal(msg.Body, &body); err != nil {
+		return err
+	}
+	message := broadcast.BroadcastMessage{
+		Value: int(body["message"].(float64)),
+	}
+	if s.seen.Set(message.Value) {
+		s.mqueue.Enqueue(message)
+		s.notify()
+	}
+	//mqueue <- message
+	return s.n.Reply(msg, map[string]any{
+		"type": "broadcast_ok",
+	})
+}
+
+func (s *broadcastServer) handleRead(msg maelstrom.Message) error {
+	var body map[string]any
+	if err := json.Unmarshal(msg.Body, &body); err != nil {
+		return err
+	}
+	body["type"] = "read_ok"
+	body["messages"] = s.seen.Items()
+	return s.n.Reply(msg, body)
+}
+
+func (s *broadcastServer) handleTopology(msg maelstrom.Message) error {
+	var body TopologyMessage
+	if err := json.Unmarshal(msg.Body, &body); err != nil {
+		return err
+	}
+	me := s.n.ID()
+	t := body.Topology
+	ng, ok := t[me]
+	if !ok {
+		return errors.New("invalid topology")
 	}
 
-	n.Handle("broadcast", func(msg maelstrom.Message) error {
-		var body map[string]any
-		if err := json.Unmarshal(msg.Body, &body); err != nil {
-			return err
-		}
-		message := BroadcastMessage{
-			Value: int(body["message"].(float64)),
-		}
-		if seen.Set(message.Value) {
-			mqueue.Enqueue(message)
-			notify()
-		}
-		//mqueue <- message
-		return n.Reply(msg, map[string]any{
-			"type": "broadcast_ok",
-		})
+	s.topology.SetNeighbors(ng)
+	// notify the consumer here. Handles edge case
+	// where messages arrive before topology is known and then no more
+	// messages arrive
+	s.notify()
+	return s.n.Reply(msg, map[string]string{
+		"type": "topology_ok",
 	})
+}
 
-	n.Handle("read", func(msg maelstrom.Message) error {
-		var body map[string]any
-		if err := json.Unmarshal(msg.Body, &body); err != nil {
-			return err
-		}
-		body["type"] = "read_ok"
-		body["messages"] = seen.Items()
-		return n.Reply(msg, body)
-	})
-
-	n.Handle("topology", func(msg maelstrom.Message) error {
-		var body TopologyMessage
-		if err := json.Unmarshal(msg.Body, &body); err != nil {
-			return err
-		}
-		me := n.ID()
-		t := body.Topology
-		ng, ok := t[me]
-		if !ok {
-			return errors.New("invalid topology")
-		}
-
-		topology.SetNeighbors(ng)
-		// notify the consumer here. Handles edge case
-		// where messages arrive before topology is known and then no more
-		// messages arrive
-		notify()
-		return n.Reply(msg, map[string]string{
-			"type": "topology_ok",
-		})
-	})
-
+func (s *broadcastServer) forwardLoop(ctx context.Context) {
 	// pull messagess off the broadcast queue
 	// Main responsibility is to keep track of messages we have seen
 	// and if a new message is received, we dispatch it to the broadcaster
 	go func() {
-		for range wake {
+		for range s.wake {
 			// keep buffering messages in mqueue
 			// if we don't have neighbors yet
-			if len(topology.GetNeighbors()) == 0 {
+			if len(s.topology.GetNeighbors()) == 0 {
 				continue
 			}
 			// drain messages
 			for {
-				m, ok := mqueue.Dequeue()
+				m, ok := s.mqueue.Dequeue()
 				if !ok {
 					// queue is empty so we break and wait
 					// for the next wake signal
 					break
 				}
-				broadcaster <- Broadcast{Message: m, To: topology.GetNeighbors()}
+				s.broadcaster <- broadcast.Broadcast{Message: m, To: s.topology.GetNeighbors()}
 			}
 		}
 	}()
@@ -216,45 +170,38 @@ func main() {
 	go func() {
 		for {
 			select {
-			case m, ok := <-broadcaster:
+			case m, ok := <-s.broadcaster:
 				if !ok {
 					continue
 				}
 				// each worker sends to a single destination
 				for _, v := range m.To {
-					jobs <- Broadcast{Message: m.Message, To: []string{v}}
+					s.jobs <- broadcast.Broadcast{Message: m.Message, To: []string{v}}
 				}
 			}
 		}
 	}()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	// start the workers (3 workers)
 	go func() {
 		var wg sync.WaitGroup
 		for w := 1; w <= 3; w++ {
 			wg.Add(1)
-			go worker(ctx, &wg, n, jobs, results)
+			go worker(ctx, &wg, s.n, s.jobs, s.results)
 		}
 	}()
 
 	// process results. re-queue failed broadcasts
 	go func() {
-		for r := range results {
+		for r := range s.results {
 			if r.Acked {
 				continue
 			}
-			broadcaster <- r.Broadcast
+			s.broadcaster <- r.Broadcast
 		}
 	}()
-
-	if err := n.Run(); err != nil {
-		log.Fatal(err)
-	}
 }
 
-func worker(ctx context.Context, wg *sync.WaitGroup, node *maelstrom.Node, job <-chan Broadcast, result chan<- BroadcastResult) {
+func worker(ctx context.Context, wg *sync.WaitGroup, node *maelstrom.Node, job <-chan broadcast.Broadcast, result chan<- BroadcastResult) {
 	defer wg.Done()
 	for {
 		select {
@@ -269,7 +216,7 @@ func worker(ctx context.Context, wg *sync.WaitGroup, node *maelstrom.Node, job <
 				continue
 			}
 			dest := msg.To[0]
-			node.RPC(dest, map[string]any{
+			err := node.RPC(dest, map[string]any{
 				"type": "broadcast",
 				//"msg_id":  msg.Message.ID,
 				"message": msg.Message.Value,
@@ -286,6 +233,10 @@ func worker(ctx context.Context, wg *sync.WaitGroup, node *maelstrom.Node, job <
 				result <- BroadcastResult{Broadcast: msg, Acked: true}
 				return nil
 			})
+
+			if err != nil {
+				result <- BroadcastResult{Broadcast: msg, Acked: false}
+			}
 
 		}
 	}

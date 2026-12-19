@@ -17,8 +17,8 @@ first and then fixing them.
 |---|-----------|--------|-----------|
 | 1 | [Echo](https://fly.io/dist-sys/1/) | ✅ Done | [`echo/`](echo/) |
 | 2 | [Unique ID Generation](https://fly.io/dist-sys/2/) | ✅ Done | [`unique_ids/`](unique_ids/) |
-| 3a | [Single-Node Broadcast](https://fly.io/dist-sys/3a/) | ⬜ Not started | |
-| 3b | [Multi-Node Broadcast](https://fly.io/dist-sys/3b/) | ⬜ Not started | |
+| 3a | [Single-Node Broadcast](https://fly.io/dist-sys/3a/) | ✅ Done | [`broadcast/`](broadcast/) |
+| 3b | [Multi-Node Broadcast](https://fly.io/dist-sys/3b/) | ✅ Done | [`broadcast/`](broadcast/) |
 | 3c | [Fault Tolerant Broadcast](https://fly.io/dist-sys/3c/) | ⬜ Not started | |
 | 3d | [Efficient Broadcast, Part I](https://fly.io/dist-sys/3d/) | ⬜ Not started | |
 | 3e | [Efficient Broadcast, Part II](https://fly.io/dist-sys/3e/) | ⬜ Not started | |
